@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <meta name="theme-color" content="#242c29">
+    <meta name="description" content="A live, pixel-art view of your AI agency at work.">
+    <title>Agency Floor · Live Office</title>
+    <link rel="stylesheet" href="/office/styles.css">
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/office/" aria-label="Agency Floor home">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span><strong>FIELDNOTE</strong><small>AGENCY FLOOR</small></span>
+      </a>
+      <div class="topbar-center"><span class="live-indicator" id="connection-dot"></span><span id="connection-label">Connecting to agency…</span></div>
+      <div class="topbar-right"><span class="floor-label">FLOOR 01</span><span class="clock-mark">●</span></div>
+    </header>
+
+    <main class="app-shell">
+      <section class="office-column" aria-labelledby="office-title">
+        <div class="section-heading office-heading">
+          <div><p class="eyebrow">The team, in its element</p><h1 id="office-title">The office <span class="title-spark">✳</span></h1></div>
+          <div class="camera-controls" aria-label="Office camera controls">
+            <button id="zoom-out" type="button" aria-label="Zoom out">−</button>
+            <span id="zoom-label">100%</span>
+            <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
+            <button id="zoom-reset" class="reset-camera" type="button">Reset view</button>
+          </div>
+        </div>
+
+        <div class="office-frame">
+          <div class="room-label"><span>OPEN WORKROOM</span><span>8 PEOPLE · 1 AGENCY</span></div>
+          <canvas id="office-canvas" aria-label="Top-down pixel-art office. Select a character to inspect agent status." tabindex="0"></canvas>
+          <div class="room-footer"><span><i class="legend-dot dot-working"></i>Live backend states</span><span>Drag to pan · Scroll to zoom · Select an agent</span></div>
+        </div>
+
+        <div class="roster-block">
+          <div class="minor-heading"><h2>On the floor</h2><span id="active-count">—</span></div>
+          <div id="agent-roster" class="agent-roster" aria-label="Agency agents"></div>
+        </div>
+      </section>
+
+      <aside class="side-column" aria-label="Agency controls and details">
+        <section class="panel michael-panel" aria-labelledby="michael-title">
+          <div class="panel-kicker"><span class="tiny-pixel-star">✳</span> TALK TO YOUR AGENCY</div>
+          <div class="michael-intro"><div class="michael-avatar">M<span>✳</span></div>
+            <div><p class="eyebrow">CEO · YOUR RIGHT-HAND LEAD</p><h2 id="michael-title">Michael</h2><p id="agency-health" class="agency-health"><i></i>Waiting for your next brief</p></div>
+          </div>
+          <div id="chat-history" class="chat-history" aria-live="polite" aria-label="Conversation with Michael"></div>
+          <form id="chat-form" class="chat-form">
+            <label class="sr-only" for="chat-input">Message Michael</label>
+            <textarea id="chat-input" rows="2" maxlength="5000" placeholder="What can the team help you with?" required></textarea>
+            <div id="voice-status" class="voice-status" role="status" aria-live="polite">Voice is ready. You can also type to Michael.</div>
+            <div id="voice-error" class="inline-error" role="alert" hidden></div>
+            <div class="chat-form-footer"><span>Michael will route this through the agency.</span>
+              <div class="chat-actions">
+                <button id="voice-stop" class="voice-stop" type="button" hidden>Cancel</button>
+                <button id="voice-button" class="voice-button" type="button" aria-label="Start voice message">Mic</button>
+                <button id="send-button" type="submit"><span>Send to Michael</span><b aria-hidden="true">↗</b></button>
+              </div>
+            </div>
+          </form>
+          <p id="chat-error" class="inline-error" role="alert" hidden></p>
+        </section>
+
+        <section class="panel agent-detail-panel" aria-labelledby="agent-detail-title">
+          <div class="minor-heading"><h2 id="agent-detail-title">Agent details</h2><span class="panel-index">01</span></div>
+          <div id="agent-detail" class="agent-detail"><div class="empty-inline">Select a teammate to see their live assignment.</div></div>
+        </section>
+
+        <section class="panel workflow-panel" aria-labelledby="workflow-title">
+          <div class="minor-heading"><h2 id="workflow-title">Work in motion</h2><span class="panel-index">02</span></div>
+          <div id="workflow-detail"><div class="empty-inline">Workflow state will appear here.</div></div>
+        </section>
+
+        <section class="panel event-panel" aria-labelledby="event-title">
+          <div class="minor-heading"><h2 id="event-title">Office notes</h2><span class="event-live-tag"><i></i>LIVE</span></div>
+          <ol id="event-feed" class="event-feed" aria-live="polite"></ol>
+        </section>
+      </aside>
+    </main>
+    <footer class="site-footer"><span>FIELDNOTE AGENCY · LIVE BACKEND VIEW</span><span>Original pixel office · State belongs to the agency API</span></footer>
+    <script type="module" src="/office/js/main.js"></script>
+  </body>
+</html>
