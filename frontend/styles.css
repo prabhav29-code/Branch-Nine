@@ -8,3 +8,50 @@
 
 .chat-actions{display:flex;align-items:center;gap:6px}.voice-status{font:9px var(--mono);color:#817c70;padding:7px 1px 0;min-height:24px}.voice-status.is-recording{color:#a3443c}.voice-status.is-busy{color:#946829}.voice-stop,.voice-button{border:1px solid #d6cbb9;background:#f7f2e8;color:#50483c;min-width:38px;height:34px;padding:0 9px;font:10px var(--mono);cursor:pointer}.voice-button{background:#e4eadf;border-color:#bfcdb8;color:#385742}.voice-button:disabled,.voice-stop:disabled{opacity:.55;cursor:wait}.voice-stop[hidden],.voice-button[hidden]{display:none}.voice-status:empty{display:none}.speak-response{margin-top:5px;border:0;background:#e9efe3;color:#426046;padding:6px 8px;font:9px var(--mono);cursor:pointer}.speak-response:hover{background:#dce8d5}.chat-message.from-michael .speak-response{display:block}.chat-form-footer{min-height:42px}.chat-actions #send-button{min-height:38px}
 @media(max-width:580px){.camera-controls button{min-width:44px;height:44px}.camera-controls .reset-camera{min-width:44px;padding:0 8px}.agent-chip{min-height:46px}.chat-actions button{min-height:44px}.chat-actions .voice-button,.chat-actions .voice-stop{min-width:48px}.chat-actions #send-button{min-height:44px;padding:0 12px}.chat-form textarea{min-height:64px;font-size:16px}.voice-status{font-size:10px;min-height:29px}}
+
+/* Operations panels: human approval, notifications, Creed Q&A, read-only Gmail monitor */
+.approval-controls{display:grid;grid-template-columns:auto 1fr;gap:6px 8px;align-items:center;margin-bottom:8px}
+.approval-controls label{font:9px var(--mono);text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.approval-controls input,.creed-form input{min-height:32px;border:1px solid #d6cbb9;border-radius:6px;background:#fffdf8;color:var(--ink);padding:6px 8px;font:12px var(--sans);width:100%}
+.approval-hint{margin:6px 0 10px;font-size:11px;color:var(--muted);line-height:1.4}
+.approval-list,.notification-list,.creed-thread,.gmail-panel-body{display:grid;gap:8px}
+.approval-card,.notification-row,.creed-message{border:1px solid var(--line);background:#fffdf8;border-radius:8px;padding:9px 10px}
+.approval-card p,.notification-row p,.creed-message p{margin:5px 0;font-size:12px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
+.approval-card small,.notification-meta,.creed-message small,.gmail-meta{display:block;font:10px var(--mono);color:var(--muted);margin-top:3px;overflow-wrap:anywhere}
+.approval-state{font:9px var(--mono);text-transform:uppercase;letter-spacing:.05em;padding:3px 6px;border-radius:999px;border:1px solid var(--line);background:#f4eee2}
+.approval-state.approval-pending{color:#8a5a14;background:#fbefd8;border-color:#e4c58e}
+.approval-state.approval-approved{color:#2f6844;background:#e4f1e6;border-color:#b7d8bf}
+.approval-state.approval-rejected{color:#983c33;background:#f9e2de;border-color:#e3b1a9}
+.approval-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
+.approval-actions button,.notification-tools button,.notification-read,.creed-form button,.small-action{min-height:32px;border:1px solid #d6cbb9;border-radius:6px;background:#f7f2e8;color:#50483c;padding:5px 10px;font:11px var(--sans);cursor:pointer}
+.approval-actions button:hover,.notification-tools button:hover,.notification-read:hover,.creed-form button:hover,.small-action:hover{background:#efe6d6}
+.approval-actions button:disabled,.notification-tools button:disabled,.notification-read:disabled,.creed-form button:disabled,.small-action:disabled{opacity:.55;cursor:not-allowed}
+.approval-actions button.is-danger{color:#983c33;border-color:#e3b1a9;background:#fbebe8}
+.approval-delivered{margin:6px 0 0;font-size:11px;color:#2f6844}
+.notification-row.is-unread{border-left:3px solid var(--accent)}
+.notification-row.is-read{opacity:.72}
+.notification-row.severity-warning{border-left-color:#b98a2e}.notification-row.severity-error{border-left-color:var(--red)}
+.notification-tools{display:flex;align-items:center;gap:6px;font:10px var(--mono);color:var(--muted)}
+.creed-form{display:flex;gap:6px;margin-bottom:8px}
+.creed-form input{flex:1}
+.creed-form button{flex:0 0 auto}
+.creed-message span{display:block;font:9px var(--mono);text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-bottom:2px}
+.creed-message.from-user{background:#f4eee2}
+.creed-message.from-creed{border-left:3px solid #85b5d4}
+.creed-message.is-error{border-left-color:var(--red);color:#983c33}
+.creed-evidence{margin-top:6px}
+.creed-evidence summary{cursor:pointer;font:10px var(--mono);color:var(--muted)}
+.creed-evidence ul{margin:6px 0 0;padding-left:16px;display:grid;gap:5px;font-size:11px}
+.creed-evidence li small{display:block}
+.creed-thread{max-height:320px;overflow:auto}
+.gmail-status-line{display:flex;align-items:center;gap:8px;font:11px var(--mono);color:var(--muted)}
+.gmail-badge{padding:3px 7px;border-radius:999px;border:1px solid var(--line);background:#f4eee2;color:#5a554c;font-size:10px}
+.gmail-badge.is-on{background:#e4f1e6;border-color:#b7d8bf;color:#2f6844}
+.gmail-note{margin:0;font-size:11px;color:var(--muted);line-height:1.45}
+.gmail-replies{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.gmail-replies li{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:#fffdf8}
+.gmail-replies li strong{display:block;font-size:12px}
+.gmail-replies li span{display:block;font:10px var(--mono);color:var(--muted);overflow-wrap:anywhere}
+.gmail-replies li p{margin:4px 0 0;font-size:11px;color:#5a554c;overflow-wrap:anywhere}
+@media(max-width:850px){.approval-panel,.notification-panel,.creed-panel,.gmail-panel,.event-panel,.agent-detail-panel{grid-column:span 2}}
+@media(max-width:580px){.approval-controls{grid-template-columns:1fr}.approval-actions button,.notification-tools button,.notification-read,.creed-form button,.small-action{min-height:44px}}

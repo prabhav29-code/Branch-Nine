@@ -16,3 +16,5 @@ data/
 *.sqlite3
 *.db
 agency-upload.zip
+
+*.egg-info/

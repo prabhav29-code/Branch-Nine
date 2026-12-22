@@ -106,10 +106,20 @@ def _enforce_specialist_routes(
         expected: AgentName | None = None
         if re.search(r"\b(code|coding|implement|debug|refactor|software|script)\b", description):
             expected = AgentName.BUILDER
-        elif re.search(r"\b(draft|write|email|article|copy|campaign|compose)\b", description):
+        elif re.search(
+            r"^\s*(draft|write|compose|email|copyedit|proofread|rewrite)\b",
+            description,
+        ) or re.search(r"\b(article|copy|campaign|blog|newsletter|outreach email)\b", description):
             expected = AgentName.CONTENT
-        elif re.search(r"\b(research|find|source|verify|evidence|investigate|prospect)\b", description):
+        elif re.search(
+            r"\b(research|find|identify|source|verify|evidence|investigate|prospect|"
+            r"prospects|prospecting|customer|customers|discovery|lead|leads|market)\b",
+            description,
+        ):
+            # Customer/prospect discovery belongs to research (Dwight).
             expected = AgentName.RESEARCH
+        elif re.search(r"\b(draft|write|email|compose)\b", description):
+            expected = AgentName.CONTENT
         elif re.search(r"\b(analy[sz]e|analysis|rank|compare|rubric|calculate|score|quantitative)\b", description):
             expected = AgentName.DATA
         if expected is not None and expected != step.agent:
@@ -292,11 +302,6 @@ class OrchestrationService:
                 extra={"task_id": str(task_id), "score": review.score,
                        "rejected_steps": review.retry_step_ids},
             )
-            logger.info(
-                "QA passed" if review.passed else "QA rejected work",
-                extra={"task_id": str(task_id), "score": review.score,
-                       "rejected_steps": review.retry_step_ids},
-            )
             await self._remember(
                 task_id, qa_task.task_id, AgentName.QA, MemoryType.QA_FINDING,
                 {"review": review.model_dump(mode="json"), "summary": qa_result.summary},
@@ -365,11 +370,6 @@ class OrchestrationService:
                         extra={"task_id": str(task_id), "score": review.score,
                                "rejected_steps": review.retry_step_ids},
                     )
-                    logger.info(
-                        "QA passed after retry" if review.passed else "QA rejected retried work",
-                        extra={"task_id": str(task_id), "score": review.score,
-                               "rejected_steps": review.retry_step_ids},
-                    )
                     await self._remember(
                         task_id, qa_task.task_id, AgentName.QA, MemoryType.QA_FINDING,
                         {"review": review.model_dump(mode="json"), "summary": qa_result.summary},
@@ -395,6 +395,9 @@ class OrchestrationService:
                 {"summary": final.summary, "output": final.output},
                 relevant_agents=[AgentName.CEO], importance=5,
             )
+            # Nothing reaches a customer until a human approves this completed
+            # draft. Greeting-only conversations returned earlier above.
+            await self.state.request_delivery_approval(task_id)
             logger.info("Workflow task completed", extra={"task_id": str(task_id)})
             return OrchestrationResult(
                 task_id=task_id,

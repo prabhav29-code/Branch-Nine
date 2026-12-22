@@ -1,6 +1,8 @@
 export function initialStore() {
   return {
     overview: null, agents: [], tasks: [], workflows: [], events: [],
+    notifications: [], approvals: [], gmailStatus: null, gmailReplies: [],
+    creed: [],
     selectedAgent: "ceo", selectedWorkflow: null, chat: [],
     connection: "connecting", error: null, seenEventIds: new Set(), lastSequence: 0,
   };

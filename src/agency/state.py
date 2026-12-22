@@ -12,7 +12,10 @@ from agency.contracts import (
     AgencyEvent,
     AgencyEventType,
     AgencyOverview,
+    ApprovalStatus,
     ExecutionMetadata,
+    GmailReply,
+    Notification,
     Task,
     TaskRequest,
     TaskStatus,
@@ -39,6 +42,8 @@ class AgencyState:
         self._tasks: dict[UUID, Task] = {}
         self._agents = {name: AgentState(agent=name) for name in AgentName}
         self._workflows: dict[UUID, WorkflowState] = {}
+        self._notifications: dict[UUID, Notification] = {}
+        self._gmail_replies: dict[str, GmailReply] = {}
 
     async def initialize(self) -> None:
         if self._initialized:
@@ -51,6 +56,13 @@ class AgencyState:
             self._tasks = {task.task_id: task for task in tasks}
             self._agents = {agent.agent: agent for agent in agents}
             self._workflows = {workflow.workflow_id: workflow for workflow in workflows}
+            stored_notifications = await self.repository.list_notifications(limit=1000)
+            # Keep oldest -> newest so bounded pruning drops the oldest item.
+            self._notifications = {
+                item.notification_id: item for item in reversed(stored_notifications)
+            }
+            stored_replies = await self.repository.list_gmail_replies(limit=1000)
+            self._gmail_replies = {item.message_id: item for item in reversed(stored_replies)}
             for name in AgentName:
                 if name not in self._agents:
                     self._agents[name] = AgentState(agent=name)
@@ -384,6 +396,24 @@ class AgencyState:
                     ],
                 },
             )
+            if record.success and record.fallback_from:
+                agent_label = record.agent.value if record.agent else "Agent"
+                await self._create_notification_locked(
+                    title="Provider fallback used",
+                    message=(
+                        f"{agent_label} completed on {record.provider} "
+                        f"({record.model}) after {record.fallback_from} failed "
+                        f"({record.fallback_reason or 'transient error'})."
+                    ),
+                    category="provider", severity="warning",
+                    workflow_id=record.workflow_id or task.workflow_id,
+                    task_id=task.task_id, agent_id=record.agent,
+                    metadata={
+                        "fallback_from": record.fallback_from,
+                        "provider": record.provider,
+                        "model": record.model,
+                    },
+                )
             return task.model_copy(deep=True)
 
     async def record_qa_outcome(
@@ -451,6 +481,179 @@ class AgencyState:
         await self._ready()
         async with self._lock:
             return [item.model_copy(deep=True) for item in self._workflows.values()]
+
+    async def request_delivery_approval(self, workflow_id: UUID) -> WorkflowState:
+        """Mark a completed workflow's final result as awaiting human approval."""
+        await self._ready()
+        async with self._lock:
+            workflow = self._workflows.get(workflow_id)
+            if workflow is None:
+                raise KeyError(f"Unknown workflow: {workflow_id}")
+            if workflow.status != WorkflowStatus.COMPLETED:
+                raise ValueError("Only completed workflows can request delivery approval")
+            if workflow.approval_status != ApprovalStatus.NOT_REQUIRED:
+                return workflow.model_copy(deep=True)
+            now = datetime.now(timezone.utc)
+            workflow.approval_status = ApprovalStatus.PENDING
+            workflow.approval_requested_at = now
+            workflow.approved_at = None
+            workflow.approved_by = None
+            workflow.approval_note = None
+            workflow.updated_at = now
+            await self.repository.save_workflow(workflow)
+            await self._emit_workflow_event(
+                AgencyEventType.APPROVAL_REQUESTED, workflow,
+                status=ApprovalStatus.PENDING.value,
+                message="Final result is ready for human approval before customer delivery",
+            )
+            await self._create_notification_locked(
+                title="Human approval required",
+                message=(
+                    "A completed result is waiting for approval before customer delivery: "
+                    + workflow.description
+                ),
+                category="approval", severity="warning",
+                workflow_id=workflow.workflow_id, task_id=workflow.root_task_id,
+            )
+            return workflow.model_copy(deep=True)
+
+    async def approve_workflow(
+        self, workflow_id: UUID, *, reviewer: str = "operator", note: str = ""
+    ) -> WorkflowState:
+        """Record explicit human approval. Nothing is delivered by this call."""
+        await self._ready()
+        async with self._lock:
+            workflow = self._workflows.get(workflow_id)
+            if workflow is None:
+                raise KeyError(f"Unknown workflow: {workflow_id}")
+            if workflow.delivered_at is not None:
+                raise ValueError("Workflow has already been delivered")
+            if workflow.status != WorkflowStatus.COMPLETED:
+                raise ValueError("Only completed workflows can be approved")
+            if workflow.approval_status != ApprovalStatus.PENDING:
+                raise ValueError("Workflow is not awaiting approval")
+            now = datetime.now(timezone.utc)
+            workflow.approval_status = ApprovalStatus.APPROVED
+            workflow.approved_at = now
+            workflow.approved_by = str(safe_event_value(reviewer.strip() or "operator"))[:120]
+            workflow.approval_note = str(safe_event_value(note.strip()))[:2000] or None
+            workflow.updated_at = now
+            await self.repository.save_workflow(workflow)
+            await self._emit_workflow_event(
+                AgencyEventType.APPROVAL_APPROVED, workflow,
+                status=ApprovalStatus.APPROVED.value,
+                message=f"Deliverable approved by {workflow.approved_by}",
+                metadata={"reviewer": workflow.approved_by, "note": workflow.approval_note},
+            )
+            await self._create_notification_locked(
+                title="Deliverable approved",
+                message=f"{workflow.approved_by} approved '{workflow.description}' for delivery.",
+                category="approval", severity="info",
+                workflow_id=workflow.workflow_id, task_id=workflow.root_task_id,
+                metadata={"reviewer": workflow.approved_by},
+            )
+            return workflow.model_copy(deep=True)
+
+    async def reject_workflow(
+        self, workflow_id: UUID, *, reviewer: str = "operator", note: str = ""
+    ) -> WorkflowState:
+        """Reject a pending or approved deliverable; rejected work cannot be delivered."""
+        await self._ready()
+        async with self._lock:
+            workflow = self._workflows.get(workflow_id)
+            if workflow is None:
+                raise KeyError(f"Unknown workflow: {workflow_id}")
+            if workflow.delivered_at is not None:
+                raise ValueError("Workflow has already been delivered")
+            if workflow.approval_status not in {
+                ApprovalStatus.PENDING, ApprovalStatus.APPROVED,
+            }:
+                raise ValueError("Workflow has no approval decision to reject")
+            now = datetime.now(timezone.utc)
+            reviewer_name = str(safe_event_value(reviewer.strip() or "operator"))[:120]
+            workflow.approval_status = ApprovalStatus.REJECTED
+            workflow.approved_at = None
+            workflow.approved_by = None
+            workflow.approval_note = str(safe_event_value(note.strip()))[:2000] or None
+            workflow.updated_at = now
+            await self.repository.save_workflow(workflow)
+            await self._emit_workflow_event(
+                AgencyEventType.APPROVAL_REJECTED, workflow,
+                status=ApprovalStatus.REJECTED.value,
+                message=f"Deliverable rejected by {reviewer_name}",
+                metadata={"reviewer": reviewer_name, "note": workflow.approval_note},
+            )
+            await self._create_notification_locked(
+                title="Deliverable rejected",
+                message=(
+                    f"{reviewer_name} rejected '{workflow.description}'."
+                    + (f" Note: {workflow.approval_note}" if workflow.approval_note else "")
+                ),
+                category="approval", severity="warning",
+                workflow_id=workflow.workflow_id, task_id=workflow.root_task_id,
+                metadata={"reviewer": reviewer_name},
+            )
+            return workflow.model_copy(deep=True)
+
+    async def deliver_workflow(
+        self, workflow_id: UUID, *, customer: str = "", note: str = ""
+    ) -> WorkflowState:
+        """Release an approved deliverable. Human approval is enforced here."""
+        await self._ready()
+        async with self._lock:
+            workflow = self._workflows.get(workflow_id)
+            if workflow is None:
+                raise KeyError(f"Unknown workflow: {workflow_id}")
+            if workflow.status != WorkflowStatus.COMPLETED:
+                raise ValueError("Only completed workflows can be delivered")
+            if workflow.delivered_at is not None:
+                raise ValueError("Workflow has already been delivered")
+            if (workflow.approval_status != ApprovalStatus.APPROVED
+                    or workflow.approved_at is None):
+                raise PermissionError(
+                    "Human approval is required before any deliverable is released to a customer"
+                )
+            now = datetime.now(timezone.utc)
+            workflow.delivered_at = now
+            workflow.delivered_to = str(safe_event_value(customer.strip()))[:200] or None
+            workflow.delivered_by = workflow.approved_by or "operator"
+            workflow.delivery_note = str(safe_event_value(note.strip()))[:2000] or None
+            workflow.updated_at = now
+            await self.repository.save_workflow(workflow)
+            await self._emit_workflow_event(
+                AgencyEventType.DELIVERABLE_DELIVERED, workflow,
+                status="delivered",
+                message=(
+                    "Deliverable released to customer"
+                    + (f": {workflow.delivered_to}" if workflow.delivered_to else "")
+                ),
+                metadata={
+                    "delivered_to": workflow.delivered_to,
+                    "delivered_by": workflow.delivered_by,
+                    "note": workflow.delivery_note,
+                },
+            )
+            await self._create_notification_locked(
+                title="Deliverable released to customer",
+                message=(
+                    f"'{workflow.description}' was released by {workflow.delivered_by}"
+                    + (f" to {workflow.delivered_to}." if workflow.delivered_to else ".")
+                ),
+                category="delivery", severity="info",
+                workflow_id=workflow.workflow_id, task_id=workflow.root_task_id,
+                metadata={"delivered_to": workflow.delivered_to},
+            )
+            return workflow.model_copy(deep=True)
+
+    async def list_pending_approvals(self) -> list[WorkflowState]:
+        await self._ready()
+        async with self._lock:
+            return [
+                workflow.model_copy(deep=True)
+                for workflow in self._workflows.values()
+                if workflow.status == WorkflowStatus.COMPLETED
+                and workflow.approval_status == ApprovalStatus.PENDING
+            ]
 
     async def workflow_detail(self, workflow_id: UUID, event_limit: int = 50) -> WorkflowDetail | None:
         workflow = await self.get_workflow(workflow_id)
@@ -542,6 +745,186 @@ class AgencyState:
                 "latest_event_id": stored.event_id, "latest_event_type": stored.event_type,
             })
             await self.repository.save_agent(self._agents[agent_id])
+        await self.events.publish(stored)
+        # In-app operational notifications are created from the durable event
+        # itself. No email is sent by this path.
+        if event_type == AgencyEventType.WORKFLOW_COMPLETED:
+            await self._create_notification_locked(
+                title="Workflow completed",
+                message=message or "Workflow completed",
+                category="workflow", severity="info",
+                workflow_id=event.workflow_id, task_id=task.task_id, agent_id=agent_id,
+            )
+        elif event_type == AgencyEventType.WORKFLOW_FAILED:
+            await self._create_notification_locked(
+                title="Workflow failed",
+                message=event.message or "Workflow failed",
+                category="workflow", severity="error",
+                workflow_id=event.workflow_id, task_id=task.task_id, agent_id=agent_id,
+            )
+        elif event_type == AgencyEventType.WORKFLOW_CANCELLED:
+            await self._create_notification_locked(
+                title="Workflow cancelled",
+                message=event.message or "Workflow cancelled",
+                category="workflow", severity="warning",
+                workflow_id=event.workflow_id, task_id=task.task_id, agent_id=agent_id,
+            )
+        return stored
+
+    async def _create_notification_locked(
+        self, *, title: str, message: str, category: str = "operations",
+        severity: str = "info", workflow_id: UUID | None = None,
+        task_id: UUID | None = None, agent_id: AgentName | None = None,
+        metadata: dict[str, object] | None = None,
+    ) -> Notification:
+        """Persist and publish an in-app notification. Caller holds `_lock`."""
+        safe_severity = severity if severity in {"info", "warning", "error"} else "info"
+        notification = Notification(
+            severity=safe_severity,
+            category=str(safe_event_value(category))[:60],
+            title=str(safe_event_value(title))[:200],
+            message=str(safe_event_value(message))[:2000],
+            workflow_id=workflow_id, task_id=task_id, agent_id=agent_id,
+            metadata=safe_event_value(metadata or {}),
+        )
+        self._notifications[notification.notification_id] = notification
+        while len(self._notifications) > 1000:
+            self._notifications.pop(next(iter(self._notifications)))
+        await self.repository.save_notification(notification)
+        # Keep the notification event global (no workflow_id) so existing
+        # workflow-scoped event timelines and their contracts stay stable.
+        stored_event = await self.repository.append_event(AgencyEvent(
+            event_type=AgencyEventType.NOTIFICATION_CREATED,
+            status=notification.severity,
+            message=notification.title,
+            metadata={"notification_id": str(notification.notification_id),
+                      "category": notification.category,
+                      "severity": notification.severity},
+        ))
+        await self.events.publish(stored_event)
+        return notification.model_copy(deep=True)
+
+    async def notify(
+        self, *, title: str, message: str, category: str = "operations",
+        severity: str = "info", workflow_id: UUID | None = None,
+        task_id: UUID | None = None, agent_id: AgentName | None = None,
+        metadata: dict[str, object] | None = None,
+    ) -> Notification:
+        await self._ready()
+        async with self._lock:
+            return await self._create_notification_locked(
+                title=title, message=message, category=category, severity=severity,
+                workflow_id=workflow_id, task_id=task_id, agent_id=agent_id,
+                metadata=metadata,
+            )
+
+    async def list_notifications(
+        self, limit: int = 100, unread_only: bool = False,
+    ) -> list[Notification]:
+        await self._ready()
+        async with self._lock:
+            items = [
+                item for item in self._notifications.values()
+                if not unread_only or not item.read
+            ]
+            items.sort(key=lambda item: item.created_at, reverse=True)
+            return [item.model_copy(deep=True) for item in items[:max(1, min(limit, 500))]]
+
+    async def mark_notification_read(self, notification_id: UUID, read: bool = True) -> Notification:
+        await self._ready()
+        async with self._lock:
+            current = self._notifications.get(notification_id)
+            if current is None:
+                raise KeyError(f"Unknown notification: {notification_id}")
+            updated = current.model_copy(update={"read": read})
+            self._notifications[notification_id] = updated
+            await self.repository.save_notification(updated)
+            return updated.model_copy(deep=True)
+
+    async def mark_all_notifications_read(self) -> int:
+        await self._ready()
+        async with self._lock:
+            updated_count = 0
+            for notification_id, current in tuple(self._notifications.items()):
+                if current.read:
+                    continue
+                updated = current.model_copy(update={"read": True})
+                self._notifications[notification_id] = updated
+                await self.repository.save_notification(updated)
+                updated_count += 1
+            return updated_count
+
+    async def unread_notification_count(self) -> int:
+        await self._ready()
+        async with self._lock:
+            return sum(not item.read for item in self._notifications.values())
+
+    async def record_gmail_reply(self, reply: GmailReply) -> tuple[GmailReply, bool]:
+        """Persist a read-only Gmail reply once and notify Pam + the operator."""
+        await self._ready()
+        async with self._lock:
+            existing = self._gmail_replies.get(reply.message_id)
+            if existing is not None:
+                return existing.model_copy(deep=True), False
+            safe_reply = GmailReply.model_validate(safe_event_value(reply.model_dump(mode="python")))
+            self._gmail_replies[safe_reply.message_id] = safe_reply
+            await self.repository.save_gmail_reply(safe_reply)
+            sender = safe_reply.sender or "unknown sender"
+            subject = safe_reply.subject or "(no subject)"
+            stored_event = await self.repository.append_event(AgencyEvent(
+                event_type=AgencyEventType.GMAIL_REPLY_RECEIVED,
+                agent_id=AgentName.CONTENT,
+                status="received",
+                message=f"Gmail reply for Pam from {sender}: {subject}",
+                metadata={
+                    "message_id": safe_reply.message_id,
+                    "thread_id": safe_reply.thread_id,
+                    "from": safe_reply.sender,
+                    "subject": safe_reply.subject,
+                },
+            ))
+            await self.events.publish(stored_event)
+            await self._create_notification_locked(
+                title="New Gmail reply for Pam",
+                message=f"{sender}: {subject}" + (
+                    f" — {safe_reply.snippet}" if safe_reply.snippet else ""
+                ),
+                category="gmail", severity="info", agent_id=AgentName.CONTENT,
+                metadata={"message_id": safe_reply.message_id,
+                          "thread_id": safe_reply.thread_id},
+            )
+            return safe_reply.model_copy(deep=True), True
+
+    async def list_gmail_replies(self, limit: int = 50) -> list[GmailReply]:
+        await self._ready()
+        async with self._lock:
+            items = sorted(
+                self._gmail_replies.values(),
+                key=lambda item: item.received_at or item.discovered_at,
+                reverse=True,
+            )
+            return [item.model_copy(deep=True)
+                    for item in items[:max(1, min(limit, 500))]]
+
+    async def gmail_reply_count(self) -> int:
+        await self._ready()
+        async with self._lock:
+            return len(self._gmail_replies)
+
+    async def _emit_workflow_event(
+        self, event_type: AgencyEventType, workflow: WorkflowState, *,
+        status: str, message: str | None = None,
+        metadata: dict[str, object] | None = None,
+    ) -> AgencyEvent:
+        event = AgencyEvent(
+            workflow_id=workflow.workflow_id,
+            task_id=workflow.root_task_id,
+            event_type=event_type,
+            status=status,
+            message=str(safe_event_value(message)) if message else None,
+            metadata=safe_event_value(metadata or {}),
+        )
+        stored = await self.repository.append_event(event)
         await self.events.publish(stored)
         return stored
 

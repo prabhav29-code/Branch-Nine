@@ -12,12 +12,15 @@ from fastapi.staticfiles import StaticFiles
 
 from agency.config import ConfigurationError, load_settings
 from agency.contracts import (
-    AgentName, AgentResult, AgentState, AgencyEvent, AgencyOverview, MonitorReport,
+    AgentName, AgentResult, AgentState, AgencyEvent, AgencyOverview,
+    ApprovalDecisionRequest, CreedAnswer, CreedQuestionRequest, DeliveryRequest,
+    GmailPollResult, GmailReply, GmailStatus, MonitorReport, Notification,
     TaskRecord, TaskRequest, VoiceSpeechRequest, VoiceTranscriptionRequest,
     WorkflowDetail, WorkflowState,
 )
+from agency.gmail_monitor import gmail_monitor
 from agency.logging_config import configure_logging
-from agency.monitoring import build_monitor_report
+from agency.monitoring import answer_creed_question, build_monitor_report
 from agency.state import state
 from agency.providers import (
     OpenRouterAudioError, synthesize_voice_audio, transcribe_voice_audio,
@@ -27,10 +30,14 @@ from agency.workflows.ceo import handle_user_message
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    settings = load_settings()
+    settings = load_settings(require_api_key=False)
     configure_logging(settings.log_level)
     await state.initialize()
-    yield
+    await gmail_monitor.start(state, settings)
+    try:
+        yield
+    finally:
+        await gmail_monitor.stop()
 
 
 app = FastAPI(title="Multi-Agent Agency API", version="0.1.0", lifespan=lifespan)
@@ -73,6 +80,34 @@ async def get_agency_state() -> AgencyOverview:
 @app.get("/monitor", response_model=MonitorReport)
 async def get_monitor_report() -> MonitorReport:
     return await build_monitor_report(state)
+
+
+@app.post("/creed/ask", response_model=CreedAnswer)
+async def ask_creed(request: CreedQuestionRequest) -> CreedAnswer:
+    """Creed answers operational questions from real persisted records only."""
+    try:
+        return await answer_creed_question(state, request.question)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/gmail/status", response_model=GmailStatus)
+async def get_gmail_status() -> GmailStatus:
+    """Read-only Gmail monitoring status; disabled until credentials exist."""
+    return await gmail_monitor.status()
+
+
+@app.get("/gmail/replies", response_model=list[GmailReply])
+async def get_gmail_replies(
+    limit: int = Query(default=25, ge=1, le=200),
+) -> list[GmailReply]:
+    return await state.list_gmail_replies(limit=limit)
+
+
+@app.post("/gmail/poll", response_model=GmailPollResult)
+async def poll_gmail() -> GmailPollResult:
+    """Trigger one read-only Gmail check. Does nothing unless enabled + configured."""
+    return await gmail_monitor.poll_once()
 
 
 @app.get("/agents/{agent_name}", response_model=AgentState)
@@ -155,6 +190,78 @@ async def get_workflow(workflow_id: UUID) -> WorkflowDetail:
     if detail is None:
         raise HTTPException(status_code=404, detail="Workflow not found")
     return detail
+
+
+@app.get("/approvals", response_model=list[WorkflowState])
+async def get_pending_approvals() -> list[WorkflowState]:
+    """Completed workflows waiting for a human before customer delivery."""
+    return await state.list_pending_approvals()
+
+
+@app.post("/workflows/{workflow_id}/approve", response_model=WorkflowState)
+async def approve_workflow(
+    workflow_id: UUID, decision: ApprovalDecisionRequest,
+) -> WorkflowState:
+    try:
+        return await state.approve_workflow(
+            workflow_id, reviewer=decision.reviewer, note=decision.note
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Workflow not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/workflows/{workflow_id}/reject", response_model=WorkflowState)
+async def reject_workflow(
+    workflow_id: UUID, decision: ApprovalDecisionRequest,
+) -> WorkflowState:
+    try:
+        return await state.reject_workflow(
+            workflow_id, reviewer=decision.reviewer, note=decision.note
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Workflow not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/workflows/{workflow_id}/deliver", response_model=WorkflowState)
+async def deliver_workflow(
+    workflow_id: UUID, delivery: DeliveryRequest,
+) -> WorkflowState:
+    try:
+        return await state.deliver_workflow(
+            workflow_id, customer=delivery.customer, note=delivery.note
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Workflow not found") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/notifications", response_model=list[Notification])
+async def get_notifications(
+    limit: int = Query(default=50, ge=1, le=500),
+    unread_only: bool = False,
+) -> list[Notification]:
+    """In-app operational notifications (never sent by email)."""
+    return await state.list_notifications(limit=limit, unread_only=unread_only)
+
+
+@app.post("/notifications/read-all")
+async def read_all_notifications() -> dict[str, int]:
+    return {"updated": await state.mark_all_notifications_read()}
+
+
+@app.post("/notifications/{notification_id}/read", response_model=Notification)
+async def read_notification(notification_id: UUID) -> Notification:
+    try:
+        return await state.mark_notification_read(notification_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Notification not found") from exc
 
 
 @app.get("/events", response_model=list[AgencyEvent])

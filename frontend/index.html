@@ -6,6 +6,7 @@
     <meta name="theme-color" content="#242c29">
     <meta name="description" content="A live, pixel-art view of your AI agency at work.">
     <title>Agency Floor · Live Office</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23242c29'/%3E%3Crect x='3' y='3' width='4' height='4' fill='%23d49a43'/%3E%3Crect x='9' y='9' width='4' height='4' fill='%23c8854e'/%3E%3C/svg%3E">
     <link rel="stylesheet" href="/office/styles.css">
   </head>
   <body>
@@ -73,6 +74,42 @@
         <section class="panel workflow-panel" aria-labelledby="workflow-title">
           <div class="minor-heading"><h2 id="workflow-title">Work in motion</h2><span class="panel-index">02</span></div>
           <div id="workflow-detail"><div class="empty-inline">Workflow state will appear here.</div></div>
+        </section>
+
+        <section class="panel approval-panel" aria-labelledby="approval-title">
+          <div class="minor-heading"><h2 id="approval-title">Human approval</h2><span class="panel-index">03</span></div>
+          <div class="approval-controls">
+            <label for="approval-reviewer">Reviewer</label>
+            <input id="approval-reviewer" type="text" value="operator" maxlength="120" autocomplete="name">
+            <label for="delivery-customer">Customer (for release)</label>
+            <input id="delivery-customer" type="text" placeholder="Customer name" maxlength="200">
+          </div>
+          <p class="approval-hint">Nothing is released to a customer until you approve it here.</p>
+          <div id="approval-list" class="approval-list" aria-live="polite"></div>
+          <p id="approval-error" class="inline-error" role="alert" hidden></p>
+        </section>
+
+        <section class="panel notification-panel" aria-labelledby="notification-title">
+          <div class="minor-heading"><h2 id="notification-title">Notifications</h2><span class="notification-tools"><span id="notification-count">0 unread</span><button id="notification-read-all" type="button">Mark all read</button></span></div>
+          <div id="notification-list" class="notification-list" aria-live="polite"></div>
+          <p class="approval-hint">In-app only. No email is sent by these notifications.</p>
+        </section>
+
+        <section class="panel creed-panel" aria-labelledby="creed-title">
+          <div class="minor-heading"><h2 id="creed-title">Ask Creed</h2><span class="panel-index">OPS</span></div>
+          <form id="creed-form" class="creed-form">
+            <label class="sr-only" for="creed-question">Ask Creed about agency records</label>
+            <input id="creed-question" type="text" maxlength="2000" placeholder="What failed? What awaits approval?" required>
+            <button type="submit" id="creed-ask-button">Ask</button>
+          </form>
+          <div id="creed-answer" class="creed-thread" aria-live="polite"></div>
+          <p id="creed-error" class="inline-error" role="alert" hidden></p>
+        </section>
+
+        <section class="panel gmail-panel" aria-labelledby="gmail-title">
+          <div class="minor-heading"><h2 id="gmail-title">Pam · Gmail monitor</h2><button id="gmail-poll" type="button" class="small-action">Check now</button></div>
+          <div id="gmail-panel" class="gmail-panel-body" aria-live="polite"></div>
+          <p id="gmail-error" class="inline-error" role="alert" hidden></p>
         </section>
 
         <section class="panel event-panel" aria-labelledby="event-title">

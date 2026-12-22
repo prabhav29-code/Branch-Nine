@@ -49,11 +49,11 @@ export function renderAgentPanel(container, agentId, states, tasks, events, mode
     .sort((a, b) => new Date(a.occurred_at || 0) - new Date(b.occurred_at || 0)).at(-1);
   const configuredModel = models?.[person.id]?.model;
   const executionRoute = execution
-    ? `${execution.actual_provider || execution.provider || "unknown"} Â· ${execution.model}`
+    ? `${execution.actual_provider || execution.provider || "unknown"} · ${execution.model}`
     : "No recorded request";
   const attemptSummary = (execution?.provider_attempts || []).map(attempt =>
     `${attempt.provider}: ${attempt.success ? "succeeded" : `failed${attempt.provider_status_code ? ` (HTTP ${attempt.provider_status_code})` : ""}`}`
-  ).join(" â†’ ");
+  ).join(" → ");
   container.innerHTML = `
     <div class="panel-title-row">
       <div class="identity-lockup"><span class="portrait-swatch" style="--agent-color:${person.color}">${esc(person.name.slice(0, 1))}</span>
@@ -131,4 +131,98 @@ export function renderChat(container, chat) {
     ${item.speakable ? `<button class="speak-response" type="button" data-speak-workflow="${esc(item.workflowId)}">Hear this response</button>` : ""}
   </article>`).join("") || `<p class="chat-empty">Your conversation with Michael will appear here.</p>`;
   container.scrollTop = container.scrollHeight;
+}
+
+const approvalLabels = {
+  pending: "Awaiting approval", approved: "Approved", rejected: "Rejected",
+  not_required: "No approval required",
+};
+
+export function renderApprovalPanel(container, workflows = []) {
+  const relevant = [...workflows].filter(workflow =>
+    ["pending", "approved", "rejected"].includes(workflow.approval_status)
+    || workflow.delivered_at
+  ).sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
+  if (!relevant.length) {
+    container.innerHTML = `<div class="empty-inline">No completed drafts are waiting for a human decision.</div>`;
+    return [];
+  }
+  const cards = relevant.map(workflow => {
+    const status = workflow.approval_status || "not_required";
+    const id = esc(workflow.workflow_id);
+    const delivered = workflow.delivered_at
+      ? `<p class="approval-delivered">Released ${esc(formatTime(workflow.delivered_at))}${workflow.delivered_to ? ` to ${esc(workflow.delivered_to)}` : ""}${workflow.delivered_by ? ` by ${esc(workflow.delivered_by)}` : ""}.</p>`
+      : "";
+    const actions = workflow.delivered_at ? "" : status === "pending"
+      ? `<div class="approval-actions"><button type="button" data-approval-action="approve" data-workflow-id="${id}">Approve</button><button type="button" class="is-danger" data-approval-action="reject" data-workflow-id="${id}">Reject</button></div>`
+      : status === "approved"
+        ? `<div class="approval-actions"><button type="button" data-approval-action="deliver" data-workflow-id="${id}">Release to customer</button></div>`
+        : "";
+    return `<article class="approval-card" data-approval-card="${id}">
+      <div class="task-row-top"><strong>${esc(shortId(workflow.workflow_id))}</strong><span class="approval-state approval-${esc(status)}">${esc(approvalLabels[status] || status)}</span></div>
+      <p>${esc(workflow.description)}</p>
+      ${workflow.approved_by ? `<small>Approved by ${esc(workflow.approved_by)} · ${esc(formatTime(workflow.approved_at))}</small>` : ""}
+      ${workflow.approval_note ? `<small>Note: ${esc(workflow.approval_note)}</small>` : ""}
+      ${delivered}
+      ${actions}
+    </article>`;
+  }).join("");
+  container.innerHTML = cards;
+  return relevant;
+}
+
+export function renderNotifications(container, notifications = []) {
+  const items = [...notifications].slice(0, 12);
+  if (!items.length) {
+    container.innerHTML = `<div class="empty-inline">No operational notifications yet.</div>`;
+    return;
+  }
+  container.innerHTML = items.map(item => `<article class="notification-row ${item.read ? "is-read" : "is-unread"} severity-${esc(item.severity || "info")}">
+    <div class="task-row-top"><strong>${esc(item.title)}</strong><span class="notification-meta">${esc(item.category || "operations")} · ${esc(formatTime(item.created_at))}</span></div>
+    <p>${esc(item.message)}</p>
+    ${item.read ? "" : `<button type="button" class="notification-read" data-read-notification="${esc(item.notification_id)}">Mark read</button>`}
+  </article>`).join("");
+}
+
+export function renderCreedThread(container, thread = []) {
+  if (!thread.length) {
+    container.innerHTML = `<div class="empty-inline">Ask Creed about persisted workflows, failures, approvals, or notifications.</div>`;
+    return;
+  }
+  container.innerHTML = thread.map(item => {
+    if (item.role === "user") {
+      return `<article class="creed-message from-user"><span>You</span><p>${esc(item.text)}</p></article>`;
+    }
+    if (item.pending) {
+      return `<article class="creed-message from-creed"><span>Creed</span><p><i class="pulse-dot"></i> Reading persisted records…</p></article>`;
+    }
+    if (item.error) {
+      return `<article class="creed-message from-creed is-error"><span>Creed</span><p>${esc(item.error)}</p></article>`;
+    }
+    const evidence = (item.evidence || []).map(entry => `<li><b>${esc(entry.kind)}</b> · ${esc(entry.label)}${entry.status ? ` · ${esc(entry.status)}` : ""}${entry.summary ? `<small>${esc(entry.summary)}</small>` : ""}</li>`).join("");
+    return `<article class="creed-message from-creed"><span>Creed</span><p>${esc(item.answer)}</p>
+      ${evidence ? `<details class="creed-evidence"><summary>${esc(item.evidence.length)} persisted record(s)</summary><ul>${evidence}</ul></details>` : `<small class="creed-counts">${esc(Object.entries(item.record_counts || {}).map(([key, value]) => `${key}: ${value}`).join(" · "))}</small>`}
+    </article>`;
+  }).join("");
+  container.scrollTop = container.scrollHeight;
+}
+
+export function renderGmailPanel(container, status, replies = []) {
+  if (!status) {
+    container.innerHTML = `<div class="empty-inline">Loading read-only Gmail status…</div>`;
+    return;
+  }
+  const stateLabel = status.running ? "Monitoring" : status.enabled
+    ? (status.configured ? "Starting" : "Enabled, credentials missing") : "Off (no credentials required)";
+  const replyRows = [...replies].slice(0, 5).map(reply => `<li>
+    <strong>${esc(reply.subject || "(no subject)")}</strong>
+    <span>${esc(reply.sender || "unknown sender")} · ${esc(formatTime(reply.received_at || reply.discovered_at))}</span>
+    ${reply.snippet ? `<p>${esc(reply.snippet)}</p>` : ""}
+  </li>`).join("");
+  container.innerHTML = `
+    <div class="gmail-status-line"><span class="gmail-badge ${status.running ? "is-on" : ""}">${esc(stateLabel)}</span><span>${esc((status.stored_messages || 0))} stored repl${status.stored_messages === 1 ? "y" : "ies"}</span></div>
+    <p class="gmail-note">${esc(status.note || "Read-only Gmail monitoring. No emails are sent.")}</p>
+    ${status.last_check_at ? `<small class="gmail-meta">Last check · ${esc(formatTime(status.last_check_at))}</small>` : ""}
+    ${status.last_error ? `<div class="error-note"><span class="eyebrow">Gmail monitor note</span><p>${esc(status.last_error)}</p></div>` : ""}
+    ${replyRows ? `<ul class="gmail-replies">${replyRows}</ul>` : `<div class="empty-inline">No Gmail replies recorded yet.</div>`}`;
 }

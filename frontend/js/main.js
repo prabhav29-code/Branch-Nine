@@ -6,7 +6,9 @@ import { AgentAnimationController } from "./animation-controller.js";
 import { VoiceController } from "./voice.js";
 import { restoreConversation } from "./conversation.js";
 import {
-  renderAgentPanel, renderChat, renderEventFeed, renderRoster, renderWorkflowPanel,
+  renderAgentPanel, renderApprovalPanel, renderChat, renderCreedThread,
+  renderEventFeed, renderGmailPanel, renderNotifications, renderRoster,
+  renderWorkflowPanel,
 } from "./panels.js";
 import { initialStore, mergeEvents, mergeSnapshot, selectWorkflowId } from "./store.js";
 
@@ -51,6 +53,14 @@ function render() {
   if (workflowId) store.selectedWorkflow = workflowId;
   renderEventFeed($("#event-feed"), store.events);
   renderChat($("#chat-history"), store.chat);
+  // Use the full workflow list so approved items awaiting customer release stay visible.
+  renderApprovalPanel($("#approval-list"), store.workflows);
+  renderNotifications($("#notification-list"), store.notifications);
+  const unread = store.notifications.filter(item => !item.read).length;
+  $("#notification-count").textContent = `${unread} unread`;
+  $("#notification-read-all").disabled = unread === 0;
+  renderCreedThread($("#creed-answer"), store.creed);
+  renderGmailPanel($("#gmail-panel"), store.gmailStatus, store.gmailReplies);
   animationController.reconcile(store.agents, store.tasks, store.connection === "connected");
   world.update({ catalog: agents, states: store.agents, selectedAgent: store.selectedAgent, controller: animationController });
 
@@ -172,6 +182,112 @@ $("#chat-history").addEventListener("click", event => {
   const response = store.chat.find(item => item.workflowId === button.dataset.speakWorkflow
     && item.role === "assistant" && item.speakable);
   if (response) void voiceController.speak(response.text);
+});
+
+function showPanelError(selector, message) {
+  const element = $(selector);
+  element.textContent = message || "";
+  element.hidden = !message;
+}
+
+async function runApprovalAction(button) {
+  const action = button.dataset.approvalAction;
+  const workflowId = button.dataset.workflowId;
+  if (!workflowId) return;
+  const reviewer = ($("#approval-reviewer").value || "operator").trim() || "operator";
+  const customer = ($("#delivery-customer").value || "").trim();
+  showPanelError("#approval-error", "");
+  const card = button.closest("[data-approval-card]");
+  card?.querySelectorAll("button").forEach(item => { item.disabled = true; });
+  try {
+    if (action === "approve") await api.approve(workflowId, reviewer);
+    else if (action === "reject") await api.reject(workflowId, reviewer);
+    else if (action === "deliver") {
+      if (!customer) {
+        showPanelError("#approval-error", "Enter the customer name before releasing an approved deliverable.");
+        card?.querySelectorAll("button").forEach(item => { item.disabled = false; });
+        return;
+      }
+      await api.deliver(workflowId, customer);
+    }
+    await refreshSnapshot();
+  } catch (error) {
+    showPanelError("#approval-error", error.message);
+    card?.querySelectorAll("button").forEach(item => { item.disabled = false; });
+  }
+}
+
+$("#approval-list").addEventListener("click", event => {
+  const button = event.target.closest("[data-approval-action]");
+  if (button) void runApprovalAction(button);
+});
+
+$("#notification-list").addEventListener("click", async event => {
+  const button = event.target.closest("[data-read-notification]");
+  if (!button) return;
+  button.disabled = true;
+  try {
+    await api.markNotificationRead(button.dataset.readNotification);
+    await refreshSnapshot();
+  } catch (error) {
+    button.disabled = false;
+    store.error = error.message;
+  }
+});
+
+$("#notification-read-all").addEventListener("click", async () => {
+  $("#notification-read-all").disabled = true;
+  try {
+    await api.markAllNotificationsRead();
+    await refreshSnapshot();
+  } catch (error) {
+    store.error = error.message;
+    render();
+  }
+});
+
+$("#creed-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const input = $("#creed-question");
+  const button = $("#creed-ask-button");
+  const question = input.value.trim();
+  if (!question || button.disabled) return;
+  showPanelError("#creed-error", "");
+  store.creed.push({ role: "user", text: question });
+  const pending = { role: "assistant", pending: true };
+  store.creed.push(pending);
+  input.value = "";
+  button.disabled = true;
+  renderCreedThread($("#creed-answer"), store.creed);
+  try {
+    const answer = await api.askCreed(question);
+    store.creed.splice(store.creed.indexOf(pending), 1, {
+      role: "assistant", answer: answer.answer, evidence: answer.evidence,
+      record_counts: answer.record_counts,
+    });
+  } catch (error) {
+    store.creed.splice(store.creed.indexOf(pending), 1);
+    showPanelError("#creed-error", error.message);
+  } finally {
+    button.disabled = false;
+    renderCreedThread($("#creed-answer"), store.creed);
+  }
+});
+
+$("#gmail-poll").addEventListener("click", async () => {
+  const button = $("#gmail-poll");
+  showPanelError("#gmail-error", "");
+  button.disabled = true;
+  try {
+    const result = await api.pollGmail();
+    store.gmailStatus = result.status;
+    if (!result.polled && result.reason) showPanelError("#gmail-error", result.reason);
+    await refreshSnapshot();
+  } catch (error) {
+    showPanelError("#gmail-error", error.message);
+  } finally {
+    button.disabled = false;
+  }
 });
 
 function updateVoiceStatus(status, message = "") {

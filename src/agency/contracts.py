@@ -50,6 +50,13 @@ class WorkflowStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class ApprovalStatus(StrEnum):
+    NOT_REQUIRED = "not_required"
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
 class AgencyEventType(StrEnum):
     TASK_CREATED = "task_created"
     TASK_ASSIGNED = "task_assigned"
@@ -70,6 +77,12 @@ class AgencyEventType(StrEnum):
     WORKFLOW_COMPLETED = "workflow_completed"
     WORKFLOW_FAILED = "workflow_failed"
     WORKFLOW_CANCELLED = "workflow_cancelled"
+    APPROVAL_REQUESTED = "approval_requested"
+    APPROVAL_APPROVED = "approval_approved"
+    APPROVAL_REJECTED = "approval_rejected"
+    DELIVERABLE_DELIVERED = "deliverable_delivered"
+    NOTIFICATION_CREATED = "notification_created"
+    GMAIL_REPLY_RECEIVED = "gmail_reply_received"
 
 
 class TaskRequest(BaseModel):
@@ -86,6 +99,16 @@ class VoiceTranscriptionRequest(BaseModel):
 
 class VoiceSpeechRequest(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
+
+
+class ApprovalDecisionRequest(BaseModel):
+    reviewer: str = Field(default="operator", min_length=1, max_length=120)
+    note: str = Field(default="", max_length=2000)
+
+
+class DeliveryRequest(BaseModel):
+    customer: str = Field(default="", max_length=200)
+    note: str = Field(default="", max_length=2000)
 
 
 class AgentTask(BaseModel):
@@ -198,6 +221,17 @@ class WorkflowState(BaseModel):
     completed_at: datetime | None = None
     progress: int = Field(default=0, ge=0, le=100)
     error: str | None = None
+    # Human approval gates customer delivery. Defaults keep legacy persisted
+    # workflows loadable without a schema rewrite.
+    approval_status: ApprovalStatus = ApprovalStatus.NOT_REQUIRED
+    approval_requested_at: datetime | None = None
+    approved_at: datetime | None = None
+    approved_by: str | None = None
+    approval_note: str | None = None
+    delivered_at: datetime | None = None
+    delivered_to: str | None = None
+    delivered_by: str | None = None
+    delivery_note: str | None = None
 
 
 class AgencyEvent(BaseModel):
@@ -210,6 +244,22 @@ class AgencyEvent(BaseModel):
     event_type: AgencyEventType
     status: str
     message: str | None = None
+    metadata: dict[str, object] = Field(default_factory=dict)
+
+
+class Notification(BaseModel):
+    """In-app operational notification. No email transport is triggered."""
+
+    notification_id: UUID = Field(default_factory=uuid4)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    severity: Literal["info", "warning", "error"] = "info"
+    category: str = "operations"
+    title: str
+    message: str
+    workflow_id: UUID | None = None
+    task_id: UUID | None = None
+    agent_id: AgentName | None = None
+    read: bool = False
     metadata: dict[str, object] = Field(default_factory=dict)
 
 
@@ -240,6 +290,64 @@ class WorkflowDetail(BaseModel):
     workflow: WorkflowState
     tasks: list[Task] = Field(default_factory=list)
     recent_events: list[AgencyEvent] = Field(default_factory=list)
+
+
+class CreedQuestionRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+
+
+class CreedEvidence(BaseModel):
+    kind: Literal["task", "workflow", "agent", "event", "notification", "gmail_reply"]
+    record_id: str
+    label: str
+    status: str | None = None
+    summary: str | None = None
+    occurred_at: datetime | None = None
+    workflow_id: UUID | None = None
+
+
+class CreedAnswer(BaseModel):
+    question: str
+    answer: str
+    evidence: list[CreedEvidence] = Field(default_factory=list)
+    record_counts: dict[str, int] = Field(default_factory=dict)
+    answered_from: Literal["persisted_records"] = "persisted_records"
+    generated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class GmailReply(BaseModel):
+    """Read-only snapshot of one Gmail message; no send/draft operations exist."""
+
+    message_id: str
+    thread_id: str | None = None
+    sender: str = ""
+    recipients: str = ""
+    subject: str = ""
+    snippet: str = ""
+    received_at: datetime | None = None
+    discovered_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class GmailStatus(BaseModel):
+    enabled: bool = False
+    configured: bool = False
+    running: bool = False
+    read_only: bool = True
+    user_email: str | None = None
+    poll_seconds: int = 60
+    lookback_days: int = 3
+    last_check_at: datetime | None = None
+    last_error: str | None = None
+    new_messages_last_poll: int = 0
+    stored_messages: int = 0
+    note: str = "Read-only Gmail monitoring. No emails are sent or modified."
+
+
+class GmailPollResult(BaseModel):
+    polled: bool
+    new_messages: int = 0
+    reason: str | None = None
+    status: GmailStatus
 
 
 SPECIALIST_AGENTS = {

@@ -5,9 +5,11 @@ PostgreSQL implementation can replace SQLite without changing orchestration.
 """
 
 import asyncio
+import logging
 import os
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID
@@ -18,9 +20,20 @@ from agency.contracts import (
     AgentName,
     AgentState,
     AgencyEvent,
+    GmailReply,
+    Notification,
     Task,
     WorkflowState,
 )
+
+logger = logging.getLogger(__name__)
+
+# Bump when additive tables/indexes change. Existing databases are backed up
+# before the automatic, additive migration runs.
+SCHEMA_VERSION = 3
+_REQUIRED_TABLES = {
+    "tasks", "agents", "workflows", "events", "notifications", "gmail_replies",
+}
 
 
 class AgencyRepository(Protocol):
@@ -39,6 +52,12 @@ class AgencyRepository(Protocol):
         self, limit: int, workflow_id: UUID | None = None,
         agent_id: AgentName | None = None,
     ) -> list[AgencyEvent]: ...
+    async def save_notification(self, notification: Notification) -> None: ...
+    async def list_notifications(
+        self, limit: int = 100, unread_only: bool = False,
+    ) -> list[Notification]: ...
+    async def save_gmail_reply(self, reply: GmailReply) -> None: ...
+    async def list_gmail_replies(self, limit: int = 50) -> list[GmailReply]: ...
 
 
 def configured_database_path() -> str:
@@ -88,6 +107,31 @@ class SQLiteAgencyRepository:
             connection.close()
 
     def _initialize_sync(self) -> None:
+        database_path: Path | None = None
+        if self.path != ":memory:":
+            database_path = Path(self.path).expanduser().resolve()
+            if database_path.exists() and database_path.stat().st_size > 0:
+                # sqlite3.Connection's context manager commits but does not
+                # close, which leaks file handles on Windows.
+                with closing(sqlite3.connect(database_path)) as check:
+                    tables = {
+                        row[0] for row in check.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        )
+                    }
+                    version = int(check.execute("PRAGMA user_version").fetchone()[0])
+                migration_needed = bool(tables) and (
+                    version < SCHEMA_VERSION or not (_REQUIRED_TABLES <= tables)
+                )
+                if migration_needed:
+                    # Backup first; never migrate an existing agency database
+                    # without a restorable copy beside it.
+                    backup_path = self._backup_database(database_path)
+                    logger.info(
+                        "Existing database backed up before additive migration",
+                        extra={"backup_path": str(backup_path), "from_version": version,
+                               "to_version": SCHEMA_VERSION},
+                    )
         with self._connection() as connection:
             connection.executescript(
                 """
@@ -123,8 +167,49 @@ class SQLiteAgencyRepository:
                     ON events(workflow_id, sequence DESC);
                 CREATE INDEX IF NOT EXISTS ix_events_agent_sequence
                     ON events(agent_id, sequence DESC);
+                CREATE TABLE IF NOT EXISTS notifications (
+                    notification_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    read INTEGER NOT NULL DEFAULT 0,
+                    payload TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_notifications_created
+                    ON notifications(created_at DESC);
+                CREATE TABLE IF NOT EXISTS gmail_replies (
+                    message_id TEXT PRIMARY KEY,
+                    received_at TEXT,
+                    payload TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_gmail_replies_received
+                    ON gmail_replies(received_at DESC);
                 """
             )
+            if database_path is not None:
+                connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    @staticmethod
+    def _backup_database(database_path: Path) -> Path:
+        backup_dir = database_path.parent / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        suffix = database_path.suffix or ".sqlite3"
+        destination = backup_dir / f"{database_path.stem}-pre-migration-{timestamp}{suffix}"
+        counter = 1
+        while destination.exists():
+            destination = backup_dir / (
+                f"{database_path.stem}-pre-migration-{timestamp}-{counter}{suffix}"
+            )
+            counter += 1
+        source = sqlite3.connect(database_path)
+        try:
+            target = sqlite3.connect(destination)
+            try:
+                source.backup(target)
+            finally:
+                target.close()
+        finally:
+            source.close()
+        return destination
 
     async def _run(self, function, *args):
         await self.initialize()
@@ -258,6 +343,62 @@ class SQLiteAgencyRepository:
             ).fetchall()
         return [AgencyEvent.model_validate_json(row[0]) for row in reversed(rows)]
 
+    async def save_notification(self, notification: Notification) -> None:
+        await self._run(self._save_notification, notification.model_dump_json())
+
+    def _save_notification(self, payload: str) -> None:
+        notification = Notification.model_validate_json(payload)
+        with self._connection() as connection:
+            connection.execute(
+                "INSERT INTO notifications(notification_id, created_at, read, payload) "
+                "VALUES(?,?,?,?) ON CONFLICT(notification_id) DO UPDATE SET "
+                "read=excluded.read, payload=excluded.payload",
+                (str(notification.notification_id), notification.created_at.isoformat(),
+                 1 if notification.read else 0, payload),
+            )
+
+    async def list_notifications(
+        self, limit: int = 100, unread_only: bool = False,
+    ) -> list[Notification]:
+        return await self._run(self._list_notifications, limit, unread_only)
+
+    def _list_notifications(self, limit: int, unread_only: bool) -> list[Notification]:
+        where = " WHERE read=0" if unread_only else ""
+        with self._connection() as connection:
+            rows = connection.execute(
+                f"SELECT payload FROM notifications{where} "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [Notification.model_validate_json(row[0]) for row in rows]
+
+    async def save_gmail_reply(self, reply: GmailReply) -> None:
+        await self._run(self._save_gmail_reply, reply.model_dump_json())
+
+    def _save_gmail_reply(self, payload: str) -> None:
+        reply = GmailReply.model_validate_json(payload)
+        with self._connection() as connection:
+            connection.execute(
+                "INSERT INTO gmail_replies(message_id, received_at, payload) "
+                "VALUES(?,?,?) ON CONFLICT(message_id) DO UPDATE SET "
+                "received_at=excluded.received_at, payload=excluded.payload",
+                (reply.message_id,
+                 reply.received_at.isoformat() if reply.received_at else None,
+                 payload),
+            )
+
+    async def list_gmail_replies(self, limit: int = 50) -> list[GmailReply]:
+        return await self._run(self._list_gmail_replies, limit)
+
+    def _list_gmail_replies(self, limit: int) -> list[GmailReply]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM gmail_replies "
+                "ORDER BY COALESCE(received_at, '') DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [GmailReply.model_validate_json(row[0]) for row in rows]
+
 
 class InMemoryAgencyRepository:
     """Test adapter implementing the same boundary without disk I/O."""
@@ -267,6 +408,8 @@ class InMemoryAgencyRepository:
         self.agents: dict[AgentName, AgentState] = {}
         self.workflows: dict[UUID, WorkflowState] = {}
         self.events: list[AgencyEvent] = []
+        self.notifications: dict[UUID, Notification] = {}
+        self.gmail_replies: dict[str, GmailReply] = {}
         self._lock = asyncio.Lock()
 
     async def initialize(self) -> None:
@@ -321,3 +464,27 @@ class InMemoryAgencyRepository:
                      if (workflow_id is None or e.workflow_id == workflow_id)
                      and (agent_id is None or e.agent_id == agent_id)]
             return [e.model_copy(deep=True) for e in items[-limit:]]
+
+    async def save_notification(self, notification: Notification) -> None:
+        async with self._lock:
+            self.notifications[notification.notification_id] = notification.model_copy(deep=True)
+
+    async def list_notifications(self, limit: int = 100, unread_only: bool = False):
+        async with self._lock:
+            items = [item for item in self.notifications.values()
+                     if not unread_only or not item.read]
+            items.sort(key=lambda item: item.created_at, reverse=True)
+            return [item.model_copy(deep=True) for item in items[:limit]]
+
+    async def save_gmail_reply(self, reply: GmailReply) -> None:
+        async with self._lock:
+            self.gmail_replies[reply.message_id] = reply.model_copy(deep=True)
+
+    async def list_gmail_replies(self, limit: int = 50):
+        async with self._lock:
+            items = sorted(
+                self.gmail_replies.values(),
+                key=lambda item: item.received_at or item.discovered_at,
+                reverse=True,
+            )
+            return [item.model_copy(deep=True) for item in items[:limit]]

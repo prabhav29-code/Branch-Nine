@@ -30,6 +30,8 @@ OMNIROUTE_MODEL_ENV_NAMES = {
     if agent != AgentName.VOICE
 }
 VOICE_TEXT_MODEL_ENV_NAME = "VOICE_TEXT_MODEL"
+DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,19 @@ class Settings:
     omniroute_api_key: str | None = None
     omniroute_models: dict[AgentName, str] | None = None
     primary_provider: str = "openrouter"
+    # Direct NVIDIA API fallback (Nemotron). Optional; disabled without a key.
+    nvidia_api_key: str | None = None
+    nvidia_base_url: str = DEFAULT_NVIDIA_BASE_URL
+    nvidia_model: str = DEFAULT_NVIDIA_MODEL
+    # Read-only Gmail reply monitoring (off until credentials are supplied).
+    gmail_monitor_enabled: bool = False
+    gmail_client_id: str | None = None
+    gmail_client_secret: str | None = None
+    gmail_refresh_token: str | None = None
+    gmail_user_email: str | None = None
+    gmail_poll_seconds: int = 60
+    gmail_lookback_days: int = 3
+    gmail_max_messages: int = 20
     log_level: str = "INFO"
     api_host: str = "127.0.0.1"
     api_port: int = 8000
@@ -70,15 +85,38 @@ def load_retry_policy(env_file: Path | str = ".env") -> RetryPolicy:
     return RetryPolicy(max_attempts_per_task=maximum)
 
 
+def _resolve_env_file(env_file: Path | str) -> Path | str:
+    """Use `.env` when present; otherwise fall back to the checked-in template.
+
+    This lets a fresh extract boot without secrets (in a degraded, no-provider
+    mode) instead of crashing before the office UI can load.
+    """
+    path = Path(env_file)
+    if path.exists() or path.name != ".env":
+        return env_file
+    candidates = (
+        Path.cwd() / ".env.example",
+        Path(__file__).resolve().parents[2] / ".env.example",
+    )
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return env_file
+
+
 def load_settings(
     env_file: Path | str = ".env", *, require_api_key: bool = True
 ) -> Settings:
     """Read configuration from dotenv, with explicitly set process values overriding it."""
-    values = dotenv_values(env_file)
+    values = dotenv_values(_resolve_env_file(env_file))
     config_names = {
         "OPENROUTER_API_KEY", "AGENCY_LOG_LEVEL", "AGENCY_API_HOST", "AGENCY_API_PORT",
         "AGENCY_MAX_ATTEMPTS_PER_TASK", "AGENCY_PROVIDER_TIMEOUT_SECONDS",
         "OMNIROUTE_BASE_URL", "OMNIROUTE_API_KEY", "AGENCY_PRIMARY_PROVIDER",
+        "NVIDIA_API_KEY", "NVIDIA_BASE_URL", "NVIDIA_MODEL",
+        "GMAIL_MONITOR_ENABLED", "GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET",
+        "GMAIL_REFRESH_TOKEN", "GMAIL_USER_EMAIL", "GMAIL_POLL_SECONDS",
+        "GMAIL_LOOKBACK_DAYS", "GMAIL_MAX_MESSAGES",
         VOICE_TEXT_MODEL_ENV_NAME, *MODEL_ENV_NAMES.values(),
         *OMNIROUTE_MODEL_ENV_NAMES.values(),
     }
@@ -135,6 +173,36 @@ def load_settings(
     # accepting the legacy setting so existing .env files remain loadable, but
     # never let it pin the whole agency to OmniRoute.
 
+    nvidia_api_key = values.get("NVIDIA_API_KEY") or None
+    nvidia_base_url = (
+        (values.get("NVIDIA_BASE_URL") or "").strip().rstrip("/")
+        or DEFAULT_NVIDIA_BASE_URL
+    )
+    nvidia_model = (values.get("NVIDIA_MODEL") or "").strip() or DEFAULT_NVIDIA_MODEL
+    if not nvidia_base_url.startswith(("https://", "http://")):
+        raise ConfigurationError("NVIDIA_BASE_URL must be an http(s) URL")
+    if not nvidia_model:
+        raise ConfigurationError("NVIDIA_MODEL must not be blank")
+
+    raw_gmail_enabled = (values.get("GMAIL_MONITOR_ENABLED") or "false").strip().lower()
+    if raw_gmail_enabled not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
+        raise ConfigurationError("GMAIL_MONITOR_ENABLED must be true or false")
+    gmail_monitor_enabled = raw_gmail_enabled in {"true", "1", "yes", "on"}
+    try:
+        gmail_poll_seconds = int(values.get("GMAIL_POLL_SECONDS") or "60")
+        gmail_lookback_days = int(values.get("GMAIL_LOOKBACK_DAYS") or "3")
+        gmail_max_messages = int(values.get("GMAIL_MAX_MESSAGES") or "20")
+    except ValueError as exc:
+        raise ConfigurationError(
+            "GMAIL_POLL_SECONDS, GMAIL_LOOKBACK_DAYS and GMAIL_MAX_MESSAGES must be integers"
+        ) from exc
+    if not 15 <= gmail_poll_seconds <= 3600:
+        raise ConfigurationError("GMAIL_POLL_SECONDS must be between 15 and 3600")
+    if not 1 <= gmail_lookback_days <= 30:
+        raise ConfigurationError("GMAIL_LOOKBACK_DAYS must be between 1 and 30")
+    if not 1 <= gmail_max_messages <= 100:
+        raise ConfigurationError("GMAIL_MAX_MESSAGES must be between 1 and 100")
+
     return Settings(
         openrouter_api_key=api_key,
         models=models,
@@ -143,6 +211,17 @@ def load_settings(
         omniroute_api_key=omniroute_api_key,
         omniroute_models=omniroute_models,
         primary_provider="openrouter",
+        nvidia_api_key=nvidia_api_key,
+        nvidia_base_url=nvidia_base_url,
+        nvidia_model=nvidia_model,
+        gmail_monitor_enabled=gmail_monitor_enabled,
+        gmail_client_id=values.get("GMAIL_CLIENT_ID") or None,
+        gmail_client_secret=values.get("GMAIL_CLIENT_SECRET") or None,
+        gmail_refresh_token=values.get("GMAIL_REFRESH_TOKEN") or None,
+        gmail_user_email=values.get("GMAIL_USER_EMAIL") or None,
+        gmail_poll_seconds=gmail_poll_seconds,
+        gmail_lookback_days=gmail_lookback_days,
+        gmail_max_messages=gmail_max_messages,
         log_level=(values.get("AGENCY_LOG_LEVEL") or "INFO").upper(),
         api_host=values.get("AGENCY_API_HOST") or "127.0.0.1",
         api_port=api_port,

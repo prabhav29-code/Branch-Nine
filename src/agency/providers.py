@@ -225,13 +225,29 @@ def _audio_error(operation: str, model: str, exc: Exception) -> OpenRouterAudioE
     )
 
 
+def _configured_secrets(config: Settings | None) -> list[str]:
+    if config is None:
+        return []
+    return [key for key in (
+        config.openrouter_api_key,
+        config.omniroute_api_key,
+        config.nvidia_api_key,
+    ) if key]
+
+
 async def execute_openrouter_task(
     agent_name: AgentName,
     instructions: str,
     task: AgentTask,
     settings: Settings | None = None,
 ) -> AgentResult:
-    """Try OpenRouter first, then one agent-scoped OmniRoute failover if eligible."""
+    """Try OpenRouter first, then OmniRoute, then NVIDIA's own Nemotron API.
+
+    Secondary providers are only attempted after a transient/transport failure
+    (or OpenRouter 402 credit exhaustion). Tool-dependent roles are never
+    reported as complete through a chat-only fallback because that fallback
+    cannot supply verified hosted tool evidence.
+    """
     started = time.perf_counter()
     config: Settings | None = settings
     model_name = "unconfigured"
@@ -242,6 +258,8 @@ async def execute_openrouter_task(
     provider_name = "openrouter"
     actual_provider: str | None = "openrouter"
     current_error: Exception | None = None
+    result: AgentResult | None = None
+    response = None
     try:
         config = config or load_settings(require_api_key=False)
         model_name = config.models.get(agent_name, "unconfigured")
@@ -259,7 +277,6 @@ async def execute_openrouter_task(
             "executing role, not a specialist you are assigning work to.\n"
             f"{task.model_dump_json(indent=2)}"
         )
-        response = None
         try:
             result, response = await _execute_openrouter_agent(
                 config, agent_name, task, instructions, prompt, model_name
@@ -271,43 +288,88 @@ async def execute_openrouter_task(
         except Exception as primary_error:
             current_error = primary_error
             attempts.append(_provider_attempt("openrouter", model_name, primary_error, started, config))
+
+            # --- Second hop: OmniRoute (existing per-agent failover rules) ---
             omniroute_model = (config.omniroute_models or {}).get(agent_name) or model_name
-            configured = bool(config.omniroute_base_url and config.omniroute_api_key)
-            # 402 is eligible only after this exact agent/model previously
-            # completed through the secondary gateway. A configured key/model
-            # alone is not evidence of upstream access or credits.
+            omniroute_configured = bool(config.omniroute_base_url and config.omniroute_api_key)
             status = _provider_status_code(primary_error)
             verified_route = (agent_name, omniroute_model) in _VERIFIED_OMNIROUTE_ROUTES
             failover_eligible = _is_provider_failover_eligible(primary_error)
             if status == 402:
+                # 402 is eligible only after this exact agent/model previously
+                # completed through the secondary gateway. A configured key/model
+                # alone is not evidence of upstream access or credits.
                 failover_eligible = verified_route
-            if not (configured and failover_eligible):
-                raise
+            if omniroute_configured and failover_eligible:
+                fallback_from = "openrouter"
+                fallback_reason = _failure_reason(primary_error)
+                provider_name = "omniroute"
+                actual_provider = None
+                fallback_started = time.perf_counter()
+                try:
+                    result, actual_provider, actual_model = await _execute_omniroute_agent(
+                        config, agent_name, task, instructions, prompt, omniroute_model
+                    )
+                    # The gateway is a chat endpoint; it cannot prove that an
+                    # OpenRouter hosted tool ran. Reject tool-dependent work unless
+                    # real execution evidence is supplied by the response path.
+                    _validate_secondary_tool_evidence(agent_name, result)
+                    attempts.append(ProviderAttemptMetadata(
+                        provider="omniroute", model=actual_model, success=True,
+                        duration_ms=round((time.perf_counter() - fallback_started) * 1000),
+                    ))
+                    _VERIFIED_OMNIROUTE_ROUTES.add((agent_name, omniroute_model))
+                except Exception as fallback_error:
+                    current_error = fallback_error
+                    result = None
+                    attempts.append(_provider_attempt(
+                        "omniroute", omniroute_model, fallback_error, fallback_started, config
+                    ))
 
-            fallback_from = "openrouter"
-            fallback_reason = _failure_reason(primary_error)
-            provider_name = "omniroute"
-            actual_provider = None
-            fallback_started = time.perf_counter()
-            try:
-                result, actual_provider, actual_model = await _execute_omniroute_agent(
-                    config, agent_name, task, instructions, prompt, omniroute_model
+            # --- Third hop: NVIDIA's own API (Nemotron) ---
+            # A direct NVIDIA key is independent from OpenRouter/OmniRoute, so
+            # credit exhaustion (402) is allowed to try this hop too.
+            if result is None and config.nvidia_api_key:
+                nvidia_error = current_error or primary_error
+                nvidia_status = _provider_status_code(nvidia_error)
+                nvidia_eligible = (
+                    _is_provider_failover_eligible(nvidia_error) or nvidia_status == 402
                 )
-                # The gateway is a chat endpoint; it cannot prove that an
-                # OpenRouter hosted tool ran. Reject tool-dependent work unless
-                # real execution evidence is supplied by the response path.
-                _validate_secondary_tool_evidence(agent_name, result)
-                attempts.append(ProviderAttemptMetadata(
-                    provider="omniroute", model=actual_model, success=True,
-                    duration_ms=round((time.perf_counter() - fallback_started) * 1000),
-                ))
-                _VERIFIED_OMNIROUTE_ROUTES.add((agent_name, omniroute_model))
-            except Exception as fallback_error:
-                current_error = fallback_error
-                attempts.append(_provider_attempt(
-                    "omniroute", omniroute_model, fallback_error, fallback_started, config
-                ))
-                raise
+                if nvidia_eligible:
+                    if fallback_from is None:
+                        fallback_from = "openrouter"
+                        fallback_reason = _failure_reason(primary_error)
+                    elif provider_name != "nvidia":
+                        fallback_from = provider_name
+                        fallback_reason = _failure_reason(nvidia_error)
+                    provider_name = "nvidia"
+                    actual_provider = "nvidia"
+                    actual_model = config.nvidia_model
+                    fallback_started = time.perf_counter()
+                    try:
+                        result, actual_model = await _execute_nvidia_agent(
+                            config, agent_name, task, instructions, prompt, config.nvidia_model
+                        )
+                        _validate_secondary_tool_evidence(
+                            agent_name, result, provider_label="NVIDIA"
+                        )
+                        attempts.append(ProviderAttemptMetadata(
+                            provider="nvidia", model=actual_model, success=True,
+                            duration_ms=round((time.perf_counter() - fallback_started) * 1000),
+                        ))
+                    except Exception as nvidia_failure:
+                        current_error = nvidia_failure
+                        result = None
+                        attempts.append(_provider_attempt(
+                            "nvidia", config.nvidia_model, nvidia_failure,
+                            fallback_started, config,
+                        ))
+
+            if result is None:
+                # Preserve the original error type/status when no fallback
+                # provider was configured or eligible.
+                raise current_error or primary_error
+
         if result.agent != agent_name:
             raise ValueError(
                 f"Response agent mismatch: expected {agent_name.value}, got {result.agent.value}"
@@ -315,7 +377,7 @@ async def execute_openrouter_task(
         if agent_name == AgentName.RESEARCH:
             if response is None:
                 raise RuntimeError(
-                    "OmniRoute chat response did not provide web-search execution evidence"
+                    "Secondary chat providers did not provide web-search execution evidence"
                 )
             search_count, sources = _research_evidence(response)
             if search_count < 1 or not sources:
@@ -359,18 +421,17 @@ async def execute_openrouter_task(
         )
         return result.model_copy(update={"execution": metadata})
     except Exception as exc:
-        api_keys = [key for key in (
-            config.openrouter_api_key if config is not None else None,
-            config.omniroute_api_key if config is not None else None,
-        ) if key]
+        api_keys = _configured_secrets(config)
         safe_message = (
             attempts[-1].error if attempts and attempts[-1].error
             else _safe_provider_error_message(exc, "")
         )
         for api_key in api_keys:
             safe_message = safe_message.replace(api_key, "[REDACTED]")
-        if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
-            provider_label = provider_name.capitalize()
+        if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) and config is not None:
+            provider_label = {
+                "openrouter": "OpenRouter", "omniroute": "OmniRoute", "nvidia": "NVIDIA",
+            }.get(provider_name, provider_name.capitalize())
             safe_message = (f"{provider_label} execution timed out after "
                             f"{config.provider_timeout_seconds:g} seconds")
         retryable = _is_retryable(exc)
@@ -502,13 +563,84 @@ async def _execute_omniroute_agent(
     return result, actual_provider, actual_model
 
 
+async def _execute_nvidia_agent(
+    config: Settings, agent_name: AgentName, task: AgentTask,
+    instructions: str, prompt: str, model_name: str,
+) -> tuple[AgentResult, str]:
+    """Call NVIDIA's own OpenAI-compatible API with the configured Nemotron model."""
+    if not config.nvidia_api_key:
+        raise ConfigurationError("NVIDIA_API_KEY is not configured")
+    payload = json.dumps({
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": instructions},
+            {"role": "user", "content": prompt + (
+                "\nReturn only JSON matching AgentResult: agent, summary, output, handoff_to."
+            )},
+        ],
+        "stream": False,
+        "max_tokens": _MAX_OUTPUT_TOKENS.get(agent_name, 2048),
+    }).encode("utf-8")
+    request = Request(
+        f"{config.nvidia_base_url}/chat/completions", data=payload,
+        headers={
+            "Authorization": f"Bearer {config.nvidia_api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }, method="POST",
+    )
+    raw = await asyncio.wait_for(asyncio.to_thread(
+        _nvidia_post, request, config.provider_timeout_seconds,
+    ), timeout=config.provider_timeout_seconds)
+    try:
+        envelope = json.loads(raw.decode("utf-8"))
+        choices = envelope.get("choices") if isinstance(envelope, dict) else None
+        if not isinstance(choices, list) or not choices:
+            raise ValueError("missing choices")
+        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") for part in content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("missing assistant content")
+        text = content.strip()
+        if text.startswith("```"):
+            text = text.strip("`")
+            if text.lower().startswith("json"):
+                text = text[4:].strip()
+        result = AgentResult.model_validate_json(text)
+    except Exception as exc:
+        raise ValueError("NVIDIA returned malformed AgentResult JSON") from exc
+    if result.agent != agent_name:
+        raise ValueError("NVIDIA returned a mismatched agent identifier")
+    actual_model = (
+        str(envelope.get("model")) if isinstance(envelope, dict) and envelope.get("model")
+        else model_name
+    )
+    logger.info("NVIDIA execution succeeded", extra={
+        "agent": agent_name.value, "task_id": str(task.task_id),
+        "model": actual_model,
+    })
+    return result, actual_model
+
+
+def _nvidia_post(request: Request, timeout: float) -> bytes:
+    with urlopen(request, timeout=timeout) as response:
+        body = response.read(_MAX_AGENT_RESPONSE_BYTES + 1)
+    if len(body) > _MAX_AGENT_RESPONSE_BYTES:
+        raise ValueError("NVIDIA response exceeded size limit")
+    return body
+
+
 def _provider_attempt(
     provider: str, model: str, exc: Exception, started: float, config: Settings,
 ) -> ProviderAttemptMetadata:
     message = _safe_provider_error_message(exc)
-    for secret in (config.openrouter_api_key, config.omniroute_api_key):
-        if secret:
-            message = message.replace(secret, "[REDACTED]")
+    for secret in _configured_secrets(config):
+        message = message.replace(secret, "[REDACTED]")
     return ProviderAttemptMetadata(
         provider=provider,
         model=model,
@@ -534,15 +666,17 @@ def _is_provider_failover_eligible(exc: Exception) -> bool:
     return any(token in name for token in ("timeout", "connect", "connection", "network"))
 
 
-def _validate_secondary_tool_evidence(agent: AgentName, result: AgentResult) -> None:
-    """Never let chat-only fallback claim OpenRouter-hosted tool execution."""
+def _validate_secondary_tool_evidence(
+    agent: AgentName, result: AgentResult, *, provider_label: str = "OmniRoute",
+) -> None:
+    """Never let a chat-only fallback claim OpenRouter-hosted tool execution."""
     if agent == AgentName.RESEARCH:
         raise RuntimeError(
-            "OmniRoute chat fallback cannot provide verified web-search execution evidence"
+            f"{provider_label} chat fallback cannot provide verified web-search execution evidence"
         )
     if agent in {AgentName.BUILDER, AgentName.DATA}:
         raise RuntimeError(
-            "OmniRoute chat fallback cannot provide verified hosted-shell execution evidence"
+            f"{provider_label} chat fallback cannot provide verified hosted-shell execution evidence"
         )
 
 

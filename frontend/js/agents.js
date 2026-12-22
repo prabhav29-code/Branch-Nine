@@ -1,7 +1,7 @@
 export const agents = [
   { id: "ceo", name: "Michael", role: "CEO / Orchestrator", station: "Executive desk", color: "#d49a43", x: 322, y: 186, hair: "#49362d", shirt: "#567b9b" },
   { id: "planner", name: "Jim", role: "Planner", station: "Planning nook", color: "#85b5d4", x: 544, y: 150, hair: "#614b38", shirt: "#5c9d90" },
-  { id: "research", name: "Dwight", role: "Research", station: "Reference desk", color: "#c99050", x: 118, y: 332, hair: "#463229", shirt: "#98674b" },
+  { id: "research", name: "Dwight", role: "Research & customer discovery", station: "Reference desk", color: "#c99050", x: 118, y: 332, hair: "#463229", shirt: "#98674b" },
   { id: "builder", name: "Ryan", role: "Coding / Builder", station: "Build bench", color: "#83bd91", x: 744, y: 332, hair: "#392e28", shirt: "#626eae" },
   { id: "data", name: "Oscar", role: "Data / Analysis", station: "Analysis desk", color: "#c795c4", x: 158, y: 522, hair: "#352b28", shirt: "#7e6fa0" },
   { id: "content", name: "Pam", role: "Content", station: "Editorial desk", color: "#ec9d78", x: 414, y: 522, hair: "#8a4f3f", shirt: "#cf7668" },

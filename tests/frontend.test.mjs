@@ -10,7 +10,9 @@ import { drawAgent } from '../frontend/js/agent-sprite.js';
 import { AgentAnimationController, backendPose } from '../frontend/js/animation-controller.js';
 import { MovementController, movementGeometry } from '../frontend/js/movement-controller.js';
 import { formatFromMime, VoiceController } from '../frontend/js/voice.js';
-import { renderAgentPanel } from '../frontend/js/panels.js';
+import {
+  renderAgentPanel, renderApprovalPanel, renderCreedThread, renderGmailPanel, renderNotifications,
+} from '../frontend/js/panels.js';
 import { initialStore, mergeEvents, mergeSnapshot, currentPhase, selectWorkflowId, tasksForWorkflow, workflowProgress } from '../frontend/js/store.js';
 
 test('all eight office identities map to their existing backend roles', () => {
@@ -20,6 +22,7 @@ test('all eight office identities map to their existing backend roles', () => {
   assert.deepEqual(agents.map(agent => agent.name), [
     'Michael', 'Jim', 'Dwight', 'Ryan', 'Oscar', 'Pam', 'Angela', 'Creed',
   ]);
+  assert.match(agents.find(agent => agent.id === 'research').role, /customer discovery/i);
 });
 
 test('agent detail shows configured and latest actual model routes', () => {
@@ -400,4 +403,135 @@ test('responsive office includes phone layout and reduced-motion support', async
   assert.match(css, /prefers-reduced-motion/);
   assert.match(css, /touch-action:none/);
   assert.match(css, /min-height:44px/);
+});
+
+test('human approval panel renders pending, approved and delivered workflows safely', () => {
+  const container = { innerHTML: '' };
+  const relevant = renderApprovalPanel(container, [
+    { workflow_id: 'wf-pending', description: 'Brief <script>alert(1)</script>', approval_status: 'pending', updated_at: '2026-12-22T10:00:00Z' },
+    { workflow_id: 'wf-approved', description: 'Approved brief', approval_status: 'approved', approved_by: 'Alex', approved_at: '2026-12-22T10:01:00Z', updated_at: '2026-12-22T10:01:00Z' },
+    { workflow_id: 'wf-delivered', description: 'Delivered brief', approval_status: 'approved', delivered_at: '2026-12-22T10:02:00Z', delivered_to: 'Acme', updated_at: '2026-12-22T10:02:00Z' },
+    { workflow_id: 'wf-plain', description: 'Legacy', approval_status: 'not_required', updated_at: '2026-12-22T10:03:00Z' },
+  ]);
+  assert.equal(relevant.length, 3);
+  assert.match(container.innerHTML, /data-approval-action="approve" data-workflow-id="wf-pending"/);
+  assert.match(container.innerHTML, /data-approval-action="reject" data-workflow-id="wf-pending"/);
+  assert.match(container.innerHTML, /data-approval-action="deliver" data-workflow-id="wf-approved"/);
+  assert.match(container.innerHTML, /Released .* to Acme/);
+  assert.match(container.innerHTML, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.doesNotMatch(container.innerHTML, /<script>/);
+  assert.doesNotMatch(container.innerHTML, /wf-plain/);
+  renderApprovalPanel(container, []);
+  assert.match(container.innerHTML, /No completed drafts/);
+});
+
+test('notification center and Creed thread render persisted evidence and escape markup', () => {
+  const notifications = { innerHTML: '' };
+  renderNotifications(notifications, [
+    { notification_id: 'n-1', title: 'Approval <b>needed</b>', message: 'Check & approve', category: 'approval', severity: 'warning', read: false, created_at: '2026-12-22T10:00:00Z' },
+    { notification_id: 'n-2', title: 'Released', message: 'Done', category: 'delivery', severity: 'info', read: true, created_at: '2026-12-22T09:00:00Z' },
+  ]);
+  assert.match(notifications.innerHTML, /data-read-notification="n-1"/);
+  assert.doesNotMatch(notifications.innerHTML, /data-read-notification="n-2"/);
+  assert.match(notifications.innerHTML, /&lt;b&gt;needed&lt;\/b&gt;/);
+
+  const thread = { innerHTML: '', scrollTop: 0, scrollHeight: 120 };
+  renderCreedThread(thread, [
+    { role: 'user', text: 'What failed?' },
+    { role: 'assistant', answer: 'One task failed: <sync>', evidence: [{ kind: 'task', label: 'Sync <vendor>', status: 'failed' }], record_counts: { tasks: 3 } },
+    { role: 'assistant', pending: true },
+    { role: 'assistant', error: 'backend offline' },
+  ]);
+  assert.match(thread.innerHTML, /Reading persisted records/);
+  assert.match(thread.innerHTML, /1 persisted record\(s\)/);
+  assert.match(thread.innerHTML, /One task failed: &lt;sync&gt;/);
+  assert.match(thread.innerHTML, /backend offline/);
+  assert.equal(thread.scrollTop, thread.scrollHeight);
+});
+
+test('Gmail monitor panel always states read-only behavior and surfaces errors', () => {
+  const container = { innerHTML: '' };
+  renderGmailPanel(container, null, []);
+  assert.match(container.innerHTML, /Loading read-only Gmail/);
+  renderGmailPanel(container, {
+    enabled: false, configured: false, running: false, read_only: true,
+    stored_messages: 0, note: 'Read-only Gmail monitoring. No emails are sent or modified.',
+  }, []);
+  assert.match(container.innerHTML, /Off \(no credentials required\)/);
+  assert.match(container.innerHTML, /Read-only Gmail monitoring/);
+  assert.match(container.innerHTML, /No Gmail replies recorded/);
+  renderGmailPanel(container, {
+    enabled: true, configured: false, running: false, read_only: true,
+    stored_messages: 1, last_error: 'Credentials missing', note: 'Read-only',
+  }, [{ message_id: 'm1', sender: 'Dana <dana@acme.example>', subject: 'Re: <Brief>', snippet: 'Approved <ok>' }]);
+  assert.match(container.innerHTML, /Enabled, credentials missing/);
+  assert.match(container.innerHTML, /Credentials missing/);
+  assert.match(container.innerHTML, /Re: &lt;Brief&gt;/);
+  assert.match(container.innerHTML, /Dana &lt;dana@acme.example&gt;/);
+  assert.match(container.innerHTML, /Approved &lt;ok&gt;/);
+});
+
+test('API client wires approval, notification, Creed and Gmail operations', async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    calls.push({ url, method: options.method || 'GET', body: options.body ? JSON.parse(options.body) : null });
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  await api.approve('wf-1', 'Alex', 'Looks good');
+  await api.reject('wf-2', 'Alex', 'Needs work');
+  await api.deliver('wf-1', 'Acme', 'Portal');
+  await api.markNotificationRead('n-1');
+  await api.markAllNotificationsRead();
+  await api.askCreed('What failed?');
+  await api.pollGmail();
+  globalThis.fetch = original;
+  assert.deepEqual(calls.map(call => `${call.method} ${call.url}`), [
+    'POST /workflows/wf-1/approve',
+    'POST /workflows/wf-2/reject',
+    'POST /workflows/wf-1/deliver',
+    'POST /notifications/n-1/read',
+    'POST /notifications/read-all',
+    'POST /creed/ask',
+    'POST /gmail/poll',
+  ]);
+  assert.deepEqual(calls[0].body, { reviewer: 'Alex', note: 'Looks good' });
+  assert.deepEqual(calls[2].body, { customer: 'Acme', note: 'Portal' });
+  assert.deepEqual(calls[5].body, { question: 'What failed?' });
+});
+
+test('office page and event stream include approval, notifications, Creed and Gmail wiring', async () => {
+  const html = await readFile(new URL('../frontend/index.html', import.meta.url), 'utf8');
+  const main = await readFile(new URL('../frontend/js/main.js', import.meta.url), 'utf8');
+  const eventsSource = await readFile(new URL('../frontend/js/events.js', import.meta.url), 'utf8');
+  for (const id of ['approval-list', 'notification-list', 'creed-form', 'creed-answer', 'gmail-panel', 'gmail-poll']) {
+    assert.match(html, new RegExp(`id="${id}"`));
+  }
+  for (const call of ['renderApprovalPanel', 'renderNotifications', 'renderCreedThread', 'renderGmailPanel']) {
+    assert.match(main, new RegExp(call));
+  }
+  for (const eventName of ['approval_requested', 'approval_approved', 'deliverable_delivered', 'notification_created', 'gmail_reply_received']) {
+    assert.match(eventsSource, new RegExp(`"${eventName}"`));
+  }
+});
+
+test('snapshot loads operations data alongside the original office state', async () => {
+  const original = globalThis.fetch;
+  const urls = [];
+  globalThis.fetch = async url => {
+    urls.push(url);
+    const isList = url === '/approvals' || url.startsWith('/notifications')
+      || url.startsWith('/gmail/replies');
+    return { ok: true, json: async () => (isList ? [] : { ok: true, url }) };
+  };
+  const snapshot = await api.snapshot();
+  globalThis.fetch = original;
+  assert.ok(urls.includes('/approvals'));
+  assert.ok(urls.includes('/gmail/status'));
+  assert.ok(urls.includes('/gmail/replies?limit=20'));
+  assert.ok(urls.some(url => url.startsWith('/notifications')));
+  assert.ok(snapshot.approvals);
+  assert.ok(snapshot.notifications);
+  assert.ok(snapshot.gmailStatus);
+  assert.ok(Array.isArray(snapshot.gmailReplies));
 });
